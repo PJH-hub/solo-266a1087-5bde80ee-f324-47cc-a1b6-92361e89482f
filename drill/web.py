@@ -8,8 +8,9 @@ from typing import Any
 
 from flask import Flask, jsonify, render_template, request
 
-from .engine import DrillEngine, NoActiveSession
+from .engine import DrillEngine, NoActiveSession, RecoveryNotConfirmed
 from .nodes import DrillWorld
+from .nodes import PHASE_LISTENER_START, PHASE_MATERIAL_WRITE, PHASE_VERIFY
 from .topology import (
     CANDIDATE_LINKS,
     DEFAULT_SELECTED_KEYS,
@@ -135,10 +136,39 @@ def create_app(data_dir: str | Path | None = None) -> Flask:
     def execute_step():
         body: dict[str, Any] = request.get_json(silent=True) or {}
         inject = bool(body.get("inject_failure", False))
+        fault_phase = body.get("fault_phase")
+        if fault_phase is not None:
+            fault_phase = str(fault_phase)
+            if fault_phase not in (
+                PHASE_MATERIAL_WRITE,
+                PHASE_LISTENER_START,
+                PHASE_VERIFY,
+            ):
+                return jsonify({"ok": False, "error": "未知的故障相位。"}), 400
         try:
-            session = engine.execute_next(inject_failure=inject)
+            session = engine.execute_next(
+                inject_failure=inject, fault_phase=fault_phase
+            )
         except NoActiveSession:
             return jsonify({"ok": False, "error": "尚未生成计划。"}), 409
+        except RecoveryNotConfirmed as exc:
+            # Retry blocked: the restored previous-step config is not yet
+            # proven to accept fresh mTLS connections.
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "code": "recovery_not_confirmed",
+                        "session": engine.session.to_dict()
+                        if engine.session is not None
+                        else None,
+                        "live_states": world.state_dict(),
+                        "ports": {nid: world.nodes[nid].port for nid in NODE_ORDER},
+                    }
+                ),
+                409,
+            )
         except RuntimeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 409
         return jsonify(

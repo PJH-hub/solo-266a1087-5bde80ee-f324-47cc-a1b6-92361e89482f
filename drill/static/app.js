@@ -9,6 +9,11 @@
     [0, 0, 1, 1],
   ];
   const STATE_KEYS = ["A", "B", "C", "D"];
+  const PHASE_LABELS = {
+    material_write: "写入证书/私钥/信任根材料",
+    listener_start: "用新配置启动监听",
+    verify: "选定链路双向 TLS 实测",
+  };
 
   const $ = (id) => document.getElementById(id);
 
@@ -159,6 +164,9 @@
     (s.events || []).forEach((ev) => {
       (ev.probes || []).forEach((p) => state.probeMap.set(p.key, p));
       (ev.post_failure_probes || []).forEach((p) => state.probeMap.set(p.key, p));
+      if (ev.recovery && Array.isArray(ev.recovery.link_probes)) {
+        ev.recovery.link_probes.forEach((p) => state.probeMap.set(p.key, p));
+      }
     });
   }
 
@@ -279,6 +287,29 @@
     return `<div class="probe-mini">${probes.map(probeRowHtml).join("")}</div>`;
   }
 
+  function recoveryBoxHtml(rec) {
+    if (!rec) return "";
+    const bad = !rec.confirmed;
+    const self = rec.self_probe || {};
+    const links = rec.link_probes || [];
+    const okCount = links.filter((p) => p.ok).length;
+    const head = bad
+      ? `<span class="rec-bad-tag">✗ 恢复未确认</span>`
+      : `<span class="rec-ok-tag">✓ 恢复已确认</span>`;
+    return `
+      <div class="recovery-box ${bad ? "rec-bad" : ""}">
+        <div class="recovery-head">
+          ↩ ${head}
+          <span class="muted" style="font-weight:500">${escapeHtml(rec.reason || "恢复实测")}（全新双向 TLS 连接）</span>
+        </div>
+        <div class="rb-check">节点自身 mTLS 自检：${self.ok
+          ? "通过 —— 已用上一步配置接受新连接"
+          : "未通过：" + escapeHtml(self.error || "未知错误")}</div>
+        <div class="rb-check">选定链路恢复复测：${okCount}/${links.length} 条通过</div>
+        ${probeMiniHtml(links)}
+      </div>`;
+  }
+
   function renderEventLog() {
     const log = $("eventLog");
     const s = state.session;
@@ -289,15 +320,22 @@
     log.innerHTML = s.events.map((ev) => {
       const ok = ev.ok;
       let extra = "";
-      if (ev.error) extra += `<div class="event-error">${escapeHtml(ev.error)}</div>`;
-      if (ev.rollback_check) {
+      if (ev.error) {
+        const phaseText = PHASE_LABELS[ev.phase] || ev.phase_label || ev.phase || "未知环节";
+        extra += `<div class="rb-check">出错环节：<span class="phase-chip ${ev.phase === "verify" ? "phase-verify" : ""}">${escapeHtml(phaseText)}</span></div>`;
+        extra += `<div class="event-error">${escapeHtml(ev.error)}</div>`;
+      }
+      if (ev.recovery) {
+        extra += recoveryBoxHtml(ev.recovery);
+      } else if (ev.rollback_check) {
+        // Backward compatibility with older event payloads.
         const rb = ev.rollback_check;
         extra += `<div class="rb-check">↩ 回滚自检（${escapeHtml(ev.node_label)} 自身 mTLS）：${rb.ok ? "通过 —— 上一步配置已恢复并正常监听" : "未通过：" + escapeHtml(rb.error || "")}</div>`;
+        if (ev.post_failure_probes && ev.post_failure_probes.length) {
+          extra += `<div class="rb-check" style="font-weight:700">回滚后对全部选定链路复测（保留的上一步配置）：</div>` + probeMiniHtml(ev.post_failure_probes);
+        }
       }
-      extra += probeMiniHtml(ev.probes);
-      if (ev.post_failure_probes && ev.post_failure_probes.length) {
-        extra += `<div class="rb-check" style="font-weight:700">回滚后对全部选定链路复测（保留的上一步配置）：</div>` + probeMiniHtml(ev.post_failure_probes);
-      }
+      if (ok) extra += probeMiniHtml(ev.probes);
       return `
         <div class="event ${ok ? "ev-ok" : "ev-fail"}">
           <div class="event-head">
@@ -340,14 +378,26 @@
       btnRetryFail.hidden = true;
     } else if (s.status === "failed") {
       const step = p.steps[s.failed_step != null ? s.failed_step : s.index];
+      const phaseText = PHASE_LABELS[s.last_failure_phase] || s.last_failure_phase || "未知环节";
+      const rec = s.recovery;
+      const recLine = rec
+        ? (rec.confirmed
+          ? `<p class="hint" style="margin-top:6px;color:var(--ok)">✓ 恢复已确认：该节点正以上一步配置接受全新的双向 TLS 连接（自身自检通过，${(rec.link_probes || []).filter((x) => x.ok).length}/${(rec.link_probes || []).length} 条选定链路复测通过），可以重试本步。</p>`
+          : `<p class="hint" style="margin-top:6px;color:var(--bad)">✗ 恢复尚未确认：上一步配置还未能通过全新双向 TLS 复测，重试会被后端拒绝；请先排查节点监听与证书材料。</p>`)
+        : "";
       cur.innerHTML = `⏸ 停在 <b>第 ${s.index + 1} / ${total} 步</b>：${escapeHtml(step.title)}`;
       alertBox.hidden = false;
       alertBox.className = "run-alert alert alert-bad";
-      alertBox.innerHTML = `<h3>本步重载失败，已保留上一步配置</h3><p>${escapeHtml(s.last_error || "未知错误")}</p>
-        <p class="hint" style="margin-top:6px">计划游标未前进；节点已回滚到第 ${s.index} 步之后的配置（即本步执行前状态），可直接重试。</p>`;
+      alertBox.innerHTML = `<h3>本步失败，节点已恢复到上一步配置</h3>
+        <p>出错环节：<span class="phase-chip ${s.last_failure_phase === "verify" ? "phase-verify" : ""}">${escapeHtml(phaseText)}</span></p>
+        <p>${escapeHtml(s.last_error || "未知错误")}</p>
+        ${recLine}
+        <p class="hint" style="margin-top:6px">计划游标未前进（仍显示已提交 ${done}/${total} 步）；节点证书、私钥、信任根与监听均已回滚到本步执行前的配置，切换期间允许短暂断连。</p>`;
       btnStep.hidden = true;
       btnRetry.hidden = false;
+      btnRetry.disabled = !!(rec && !rec.confirmed);
       btnRetryFail.hidden = false;
+      btnRetryFail.disabled = !!(rec && !rec.confirmed);
     } else {
       const step = p.steps[s.index];
       cur.innerHTML = `▶ 下一步（第 ${s.index + 1} / ${total} 步）：${escapeHtml(step.title)}`;
@@ -406,20 +456,39 @@
     }
   }
 
-  async function runStep(inject) {
+  function consumeFaultMode() {
+    // The fault selection is one-shot: consumed by the next execution.
+    const el = $("faultMode");
+    const mode = el ? el.value : "";
+    if (el) el.value = "";
+    return mode || null;
+  }
+
+  async function runStep(faultPhase) {
     if (state.busy) return;
     setBusy(true);
     try {
+      const payload = { inject_failure: !!faultPhase };
+      if (faultPhase) payload.fault_phase = faultPhase;
       const r = await api("/api/step", {
         method: "POST",
-        body: JSON.stringify({ inject_failure: !!inject }),
+        body: JSON.stringify(payload),
       });
       state.session = r.session;
       mergeProbesFromSession();
       updateLive(r.live_states, r.ports);
       renderAll();
     } catch (e) {
-      alert("执行步骤失败：" + e.message);
+      if (e.data && e.data.code === "recovery_not_confirmed") {
+        // Retry blocked by the backend gate: show the fresh failed recovery.
+        if (e.data.session) state.session = e.data.session;
+        if (e.data.live_states) updateLive(e.data.live_states, e.data.ports);
+        mergeProbesFromSession();
+        renderAll();
+        alert("重试被拒绝：" + e.message);
+      } else {
+        alert("执行步骤失败：" + e.message);
+      }
     } finally {
       setBusy(false);
     }
@@ -482,13 +551,11 @@
   function bindStatic() {
     $("btnPlan").addEventListener("click", generatePlan);
     $("btnStep").addEventListener("click", () => {
-      // The fault arm is one-shot: consume the checkbox for this attempt.
-      const inject = $("injectFailure").checked;
-      $("injectFailure").checked = false;
-      runStep(inject);
+      // The fault mode is one-shot: consumed by this attempt.
+      runStep(consumeFaultMode());
     });
-    $("btnRetry").addEventListener("click", () => runStep(false));
-    $("btnRetryFail").addEventListener("click", () => runStep(true));
+    $("btnRetry").addEventListener("click", () => runStep(null));
+    $("btnRetryFail").addEventListener("click", () => runStep(consumeFaultMode() || "material_write"));
     $("btnProbeAll").addEventListener("click", probeAllNow);
     $("btnReset").addEventListener("click", resetDrill);
     $("btnRefresh").addEventListener("click", refreshTopology);

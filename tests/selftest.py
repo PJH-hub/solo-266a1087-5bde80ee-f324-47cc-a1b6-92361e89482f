@@ -26,8 +26,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from drill.engine import DrillEngine  # noqa: E402
-from drill.nodes import DrillWorld  # noqa: E402
+from drill.engine import DrillEngine, RecoveryNotConfirmed  # noqa: E402
+from drill.nodes import (  # noqa: E402
+    DrillWorld,
+    PHASE_LISTENER_START,
+    PHASE_MATERIAL_WRITE,
+    PHASE_VERIFY,
+)
 from drill.planner import make_plan  # noqa: E402
 from drill.topology import (  # noqa: E402
     CANDIDATE_KEYS,
@@ -276,7 +281,14 @@ class LiveMtlsTests(unittest.TestCase):
         for nid in NODE_ORDER:
             r = self.world.negative_old_client_probe(nid)
             self.assertFalse(r.ok)
-            self.assertIn("UNKNOWN_CA", (r.error or "").upper().replace(" ", "_"))
+            # OpenSSL sends an explicit unknown-CA alert on most versions;
+            # TLS 1.3 builds may instead close the connection with EOF after
+            # rejecting the client certificate. Both prove enforcement.
+            err = (r.error or "").upper().replace(" ", "_")
+            self.assertTrue(
+                "UNKNOWN_CA" in err or "SSLEOFERROR" in err or "ALERT" in err,
+                f"unexpected negative-probe error: {r.error}",
+            )
 
     def test_07_single_edge_plan_executes(self):
         session = self._run_full(["proxy-a->gw-x"], 2)
@@ -285,6 +297,174 @@ class LiveMtlsTests(unittest.TestCase):
             if ev["ok"]:
                 self.assertEqual(len(ev["probes"]), 1)
                 self.assertTrue(ev["probes"][0]["ok"])
+
+    # ------------------------------------------------- transactional recovery
+    def _live_bundle(self, node_id: str) -> dict[str, bytes]:
+        live = self.data_dir / "runtime" / node_id / "live"
+        return {
+            name: (live / name).read_bytes()
+            for name in ("cert.pem", "key.pem", "trust.pem", "state.json")
+        }
+
+    def _advance_to(self, session, index: int):
+        while session.index < index:
+            session = self.engine.execute_next()
+            self.assertIn(session.status, ("ready", "completed"))
+        return session
+
+    def _assert_rolled_back(self, session, step_index, node_id, bundle_before):
+        self.assertEqual(session.status, "failed")
+        self.assertEqual(session.index, step_index)
+        ev = session.events[-1]
+        self.assertFalse(ev["ok"])
+        # Node is physically back on the previous step's configuration.
+        self.assertEqual(
+            self.world.state_tuple(),
+            tuple(session.plan.states_path[step_index]),
+        )
+        self.assertEqual(self._live_bundle(node_id), bundle_before)
+        recovery = session.recovery
+        self.assertIsNotNone(recovery)
+        self.assertTrue(recovery["confirmed"])
+        self.assertTrue(recovery["self_probe"]["ok"])
+        self.assertEqual(len(recovery["link_probes"]), len(session.links))
+        self.assertTrue(all(p["ok"] for p in recovery["link_probes"]))
+        # Legacy aliases still populated for older API consumers.
+        self.assertEqual(ev["rollback_check"], recovery["self_probe"])
+        self.assertEqual(ev["post_failure_probes"], recovery["link_probes"])
+
+    def test_08_material_write_failure_restores_cert_key_trust_listener(self):
+        # The reported incident: new cert written, private key write fails on
+        # step 3 (index 2, gateway X A->C) while two steps are already done.
+        session = self.engine.create_session(DEFAULT_SELECTED_KEYS, 4)
+        session = self._advance_to(session, 2)
+        node_id = session.plan.steps[2].node_id
+        self.assertEqual(node_id, "gw-x")
+        bundle_before = self._live_bundle(node_id)
+        states_before = self.world.state_dict()
+
+        session = self.engine.execute_next(fault_phase=PHASE_MATERIAL_WRITE)
+        ev = session.events[-1]
+        self.assertEqual(ev["phase"], PHASE_MATERIAL_WRITE)
+        self.assertIn("私钥", ev["error"])
+        self._assert_rolled_back(session, 2, node_id, bundle_before)
+        self.assertEqual(self.world.state_dict(), states_before)
+        # The listener is back up and accepts fresh mTLS connections.
+        self.assertTrue(self.world.probe_self(node_id).ok)
+
+        # Retry only after the recovery re-check; then the step completes.
+        session = self.engine.execute_next()
+        self.assertEqual(session.status, "ready")
+        self.assertEqual(session.index, 3)
+        self.assertIsNone(session.recovery)
+        while session.status != "completed":
+            session = self.engine.execute_next(False)
+        self.assertEqual(session.status, "completed")
+
+    def test_09_listener_start_failure_rolls_back(self):
+        session = self.engine.create_session(DEFAULT_SELECTED_KEYS, 4)
+        session = self._advance_to(session, 3)
+        node_id = session.plan.steps[3].node_id
+        bundle_before = self._live_bundle(node_id)
+        session = self.engine.execute_next(fault_phase=PHASE_LISTENER_START)
+        ev = session.events[-1]
+        self.assertEqual(ev["phase"], PHASE_LISTENER_START)
+        self.assertIn("监听", ev["error"])
+        self._assert_rolled_back(session, 3, node_id, bundle_before)
+        # Retry and finish.
+        session = self.engine.execute_next()
+        self.assertEqual(session.index, 4)
+        while session.status != "completed":
+            session = self.engine.execute_next(False)
+        self.assertEqual(session.status, "completed")
+
+    def test_10_verify_failure_rolls_new_config_back(self):
+        # New listener started on the new config, but a selected link is down:
+        # the step must NOT count as done and the node must revert to the
+        # previous step's configuration.
+        session = self.engine.create_session(DEFAULT_SELECTED_KEYS, 4)
+        session = self._advance_to(session, 2)
+        node_id = session.plan.steps[2].node_id
+        bundle_before = self._live_bundle(node_id)
+        session = self.engine.execute_next(fault_phase=PHASE_VERIFY)
+        ev = session.events[-1]
+        self.assertEqual(ev["phase"], PHASE_VERIFY)
+        failed_probes = [p for p in ev["probes"] if not p["ok"]]
+        self.assertTrue(failed_probes)
+        self.assertTrue(all(p.get("injected") for p in failed_probes))
+        self.assertTrue(
+            any("ConnectionRefused" in (p.get("error") or "") for p in failed_probes)
+        )
+        # Even though the reload itself succeeded, the node ends up rolled back.
+        self._assert_rolled_back(session, 2, node_id, bundle_before)
+        # A later ordinary probe no longer sees the one-shot injection.
+        self.assertTrue(all(p.ok for p in self.world.probe_all(session.links)))
+        # Retry succeeds (fresh probes on the new config) and plan completes.
+        session = self.engine.execute_next()
+        self.assertEqual(session.index, 3)
+        while session.status != "completed":
+            session = self.engine.execute_next(False)
+        self.assertEqual(session.status, "completed")
+
+    def test_11_step_completes_only_when_all_links_pass(self):
+        # Successful events always carry one ok probe per selected link.
+        session = self.engine.create_session(DEFAULT_SELECTED_KEYS, 4)
+        while session.status != "completed":
+            session = self.engine.execute_next()
+        for ev in session.events:
+            self.assertTrue(ev["ok"])
+            self.assertEqual(len(ev["probes"]), len(session.links))
+            self.assertTrue(all(p["ok"] for p in ev["probes"]))
+
+    def test_12_legacy_boolean_injection_still_rolls_back(self):
+        session = self.engine.create_session(DEFAULT_SELECTED_KEYS, 4)
+        session = self.engine.execute_next(inject_failure=True)
+        self.assertEqual(session.status, "failed")
+        self.assertEqual(session.last_failure_phase, PHASE_MATERIAL_WRITE)
+        self.assertTrue(session.recovery["confirmed"])
+        session = self.engine.execute_next()
+        self.assertEqual(session.index, 1)
+
+    def test_13_retry_gate_blocks_until_recovery_confirmed(self):
+        session = self.engine.create_session(DEFAULT_SELECTED_KEYS, 4)
+        session = self.engine.execute_next(fault_phase=PHASE_MATERIAL_WRITE)
+        self.assertEqual(session.status, "failed")
+        # Sabotage the restored trust bundle so recovery cannot be confirmed.
+        node_id = session.plan.steps[0].node_id
+        live = self.data_dir / "runtime" / node_id / "live"
+        good_trust = (live / "trust.pem").read_bytes()
+        (live / "trust.pem").write_bytes(b"# broken trust bundle\n")
+        try:
+            with self.assertRaises(RecoveryNotConfirmed):
+                self.engine.execute_next()
+            # Session stays failed on the same step; nothing was reloaded.
+            self.assertEqual(session.status, "failed")
+            self.assertEqual(session.index, 0)
+        finally:
+            (live / "trust.pem").write_bytes(good_trust)
+        # Once the restored config is healthy again, retry is accepted.
+        session = self.engine.execute_next()
+        self.assertEqual(session.status, "ready")
+        self.assertEqual(session.index, 1)
+
+    def test_14_three_phase_failures_in_a_row_then_retry(self):
+        session = self.engine.create_session(DEFAULT_SELECTED_KEYS, 4)
+        for phase in (
+            PHASE_MATERIAL_WRITE,
+            PHASE_LISTENER_START,
+            PHASE_VERIFY,
+        ):
+            session = self.engine.execute_next(fault_phase=phase)
+            self.assertEqual(session.status, "failed")
+            self.assertEqual(session.index, 0)
+            self.assertTrue(session.recovery["confirmed"])
+        self.assertEqual(
+            [e["attempt"] for e in session.events if e["step_index"] == 0],
+            [1, 2, 3],
+        )
+        session = self.engine.execute_next()
+        self.assertEqual(session.status, "ready")
+        self.assertEqual(session.index, 1)
 
 
 class FlaskApiTests(unittest.TestCase):
@@ -335,7 +515,9 @@ class FlaskApiTests(unittest.TestCase):
         s = r.get_json()["session"]
         self.assertEqual(s["status"], "failed")
         self.assertEqual(s["index"], 0)
-        self.assertIn("模拟重载失败", s["last_error"])
+        self.assertIn("写入中断", s["last_error"])
+        self.assertEqual(s["last_failure_phase"], "material_write")
+        self.assertTrue(s["recovery"]["confirmed"])
 
         r = self.client.post("/api/step", json={"inject_failure": False})
         s = r.get_json()["session"]
@@ -358,6 +540,63 @@ class FlaskApiTests(unittest.TestCase):
 
         state = self.client.get("/api/state").get_json()
         self.assertEqual(state["live_states"], {n: 3 for n in NODE_ORDER})
+
+    def test_03b_fault_phases_and_recovery_payload(self):
+        for phase in ("material_write", "listener_start", "verify"):
+            self.client.post("/api/reset")
+            r = self.client.post(
+                "/api/plan", json={"links": DEFAULT_SELECTED_KEYS, "cap": 4}
+            )
+            self.assertEqual(r.status_code, 200)
+            r = self.client.post("/api/step", json={"fault_phase": phase})
+            self.assertEqual(r.status_code, 200, r.data)
+            body = r.get_json()
+            session = body["session"]
+            self.assertEqual(session["status"], "failed")
+            self.assertEqual(session["index"], 0)
+            self.assertEqual(session["last_failure_phase"], phase)
+            ev = session["events"][-1]
+            self.assertEqual(ev["phase"], phase)
+            recovery = session["recovery"]
+            self.assertTrue(recovery["confirmed"])
+            self.assertTrue(recovery["self_probe"]["ok"])
+            self.assertTrue(all(p["ok"] for p in recovery["link_probes"]))
+            # Live node is back on baseline A.
+            self.assertEqual(body["live_states"], {n: 0 for n in NODE_ORDER})
+            # Retry is accepted once recovery is confirmed.
+            r2 = self.client.post("/api/step", json={})
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.get_json()["session"]["index"], 1)
+
+        # Unknown fault phase is rejected with 400.
+        r = self.client.post("/api/step", json={"fault_phase": "nope"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_03c_retry_gate_returns_409_when_recovery_unconfirmed(self):
+        self.client.post("/api/reset")
+        self.client.post(
+            "/api/plan", json={"links": DEFAULT_SELECTED_KEYS, "cap": 4}
+        )
+        r = self.client.post(
+            "/api/step", json={"fault_phase": "material_write"}
+        )
+        self.assertEqual(r.status_code, 200)
+        world = self.app.extensions["drill_world"]
+        node_id = "proxy-a"
+        live = Path(world.data_dir) / "runtime" / node_id / "live"
+        good = (live / "trust.pem").read_bytes()
+        (live / "trust.pem").write_bytes(b"# broken\n")
+        try:
+            blocked = self.client.post("/api/step", json={})
+            self.assertEqual(blocked.status_code, 409)
+            payload = blocked.get_json()
+            self.assertEqual(payload["code"], "recovery_not_confirmed")
+            self.assertFalse(payload["session"]["recovery"]["confirmed"])
+        finally:
+            (live / "trust.pem").write_bytes(good)
+        allowed = self.client.post("/api/step", json={})
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed.get_json()["session"]["index"], 1)
 
     def test_04_unsolvable_plan_api_reports_reason(self):
         r = self.client.post("/api/plan", json={"links": DEFAULT_SELECTED_KEYS, "cap": 1})

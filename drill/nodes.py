@@ -4,7 +4,20 @@ Each built-in node is a real TLS server listening on ``127.0.0.1`` on an
 ephemeral port.  The server presents the node's current leaf certificate and
 requires a client certificate signed by one of the CAs in its current trust
 bundle (``CERT_REQUIRED``).  A node reload swaps the PEM material under
-``runtime/<node>/live`` and rebuilds the TLS listener on the same port.
+``runtime/<node>/live`` and rebuilds the TLS listener on a fresh port.
+
+Transaction semantics of a reload (see :meth:`NodeServer.reload_to`):
+
+  * the previously *committed* PEM bundle (cert/key/trust) is snapshotted
+    before anything is touched;
+  * new material is written file by file with atomic ``os.replace`` and the
+    old listener is torn down first, so a brief connection gap during the
+    switch is expected and allowed;
+  * a failure while writing the material or while bringing the new listener
+    up restores the snapshot and brings the previous listener back;
+  * the engine additionally calls :meth:`NodeServer.rollback_to_committed`
+    when the post-reload mTLS verification fails, so a node never keeps a
+    configuration whose step has not been confirmed.
 
 ``probe_link`` opens a *fresh* mutual-TLS connection from the source node's
 current identity/trust to the target node's listener and exchanges a small
@@ -15,6 +28,7 @@ therefore really happen in the OpenSSL stack.
 from __future__ import annotations
 
 import json
+import os
 import socket
 import ssl
 import threading
@@ -27,8 +41,44 @@ from .pki import Pki
 from .topology import NODE_ORDER, NODES, STATE_A, STATE_INFO, TRUST_KIND, CERT_GENERATION
 
 
+# Failure phases reported to the engine / UI.
+PHASE_MATERIAL_WRITE = "material_write"
+PHASE_LISTENER_START = "listener_start"
+PHASE_VERIFY = "verify"
+
+PHASE_LABELS = {
+    PHASE_MATERIAL_WRITE: "写入证书/私钥/信任根材料",
+    PHASE_LISTENER_START: "用新配置启动监听",
+    PHASE_VERIFY: "选定链路双向 TLS 实测",
+}
+
+
 class NodeReloadError(RuntimeError):
-    """Raised when a simulated node reload fails (the node rolls back)."""
+    """Raised when a node reload fails and the node has rolled back.
+
+    ``phase`` identifies the stage at which the failure happened
+    (``material_write`` or ``listener_start``).  When raised, the node's
+    cert/key/trust files and its listener are already back to the previous
+    committed configuration.
+    """
+
+    def __init__(self, message: str, phase: str = PHASE_MATERIAL_WRITE):
+        super().__init__(message)
+        self.phase = phase
+
+
+class NodeMaterialWriteError(NodeReloadError):
+    """The new PEM material could not be fully written (e.g. key write)."""
+
+    def __init__(self, message: str):
+        super().__init__(message, phase=PHASE_MATERIAL_WRITE)
+
+
+class NodeListenerStartError(NodeReloadError):
+    """The new TLS listener could not be started with the new material."""
+
+    def __init__(self, message: str):
+        super().__init__(message, phase=PHASE_LISTENER_START)
 
 
 @dataclass
@@ -44,6 +94,7 @@ class ProbeResult:
     client_issuer: str | None = None
     server_subject: str | None = None
     error: str | None = None
+    injected: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -123,6 +174,10 @@ class TlsThreadingHTTPServer(ThreadingHTTPServer):
         return
 
 
+# Type alias for the material snapshots.
+MaterialSnapshot = dict[str, Any]
+
+
 class NodeServer:
     """One built-in node: PEM material on disk + a reloadable mTLS server."""
 
@@ -140,35 +195,90 @@ class NodeServer:
         self._thread: threading.Thread | None = None
         self.port: int | None = None
         self.state: int = STATE_A
+        # Last *committed* material bundle, used to roll a failed reload back.
+        self._last_committed: MaterialSnapshot | None = None
+        # Bundle loaded by the latest reload but not yet confirmed by probes.
+        self._pending_bundle: MaterialSnapshot | None = None
 
         self._install_material(self.state)
         self._start_listener()
+        self._last_committed = self._snapshot_live()
 
     # ------------------------------------------------------------------ material
     def _cert_key(self) -> tuple[bytes, bytes]:
         return self.pki.leaf(self.node_id, CERT_GENERATION[self.state])
 
-    def _install_material(self, state: int) -> None:
+    def _write_atomic(self, name: str, payload: bytes | str) -> None:
+        """Write ``live/name`` via a temp file + os.replace (atomic swap)."""
+        target = self.live_dir / name
+        tmp = self.live_dir / f".{name}.tmp-{os.getpid()}-{threading.get_ident()}"
+        if isinstance(payload, bytes):
+            tmp.write_bytes(payload)
+        else:
+            tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, target)
+
+    def _state_json(self, state: int) -> str:
+        return json.dumps(
+            {
+                "node_id": self.node_id,
+                "state": state,
+                "state_key": STATE_INFO[state]["key"],
+                "cert_generation": CERT_GENERATION[state],
+                "trust_kind": TRUST_KIND[state],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    def _install_material(
+        self, state: int, fail_key_write: bool = False
+    ) -> MaterialSnapshot:
+        """Write the PEM bundle for ``state``; optionally simulate a key-write failure.
+
+        The failure happens *after* the new certificate and trust bundle have
+        been written but before the private key is replaced, reproducing the
+        reported "new cert written, key cannot be written" incident.  The
+        on-disk bundle is then partially updated; the caller is responsible
+        for restoring the committed snapshot.
+        """
         cert_pem, key_pem = self.pki.leaf(self.node_id, CERT_GENERATION[state])
         trust_pem = self.pki.trust_bundle(TRUST_KIND[state])
-        tmp_dir = self.live_dir
-        (tmp_dir / "cert.pem").write_bytes(cert_pem)
-        (tmp_dir / "key.pem").write_bytes(key_pem)
-        (tmp_dir / "trust.pem").write_bytes(trust_pem)
-        (tmp_dir / "state.json").write_text(
-            json.dumps(
-                {
-                    "node_id": self.node_id,
-                    "state": state,
-                    "state_key": STATE_INFO[state]["key"],
-                    "cert_generation": CERT_GENERATION[state],
-                    "trust_kind": TRUST_KIND[state],
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        # New certificate lands first (the dangerous ordering from the bug
+        # report): a crash after this leaves cert/trust new and key old.
+        self._write_atomic("cert.pem", cert_pem)
+        self._write_atomic("trust.pem", trust_pem)
+        if fail_key_write:
+            raise NodeMaterialWriteError(
+                f"模拟写入中断：{NODES[self.node_id]['label']}（{self.node_id}）"
+                " 的新证书与信任根已落盘，但新私钥 key.pem 写入失败（磁盘/权限故障），"
+                "材料不完整，编排器将恢复上一步的证书、私钥与信任根。"
+            )
+        self._write_atomic("key.pem", key_pem)
+        self._write_atomic("state.json", self._state_json(state))
+        return {
+            "state": state,
+            "cert.pem": cert_pem,
+            "key.pem": key_pem,
+            "trust.pem": trust_pem,
+            "state.json": self._state_json(state).encode("utf-8"),
+        }
+
+    def _snapshot_live(self) -> MaterialSnapshot:
+        """Read the current on-disk committed bundle (used before a reload)."""
+        return {
+            "state": self.state,
+            "cert.pem": (self.live_dir / "cert.pem").read_bytes(),
+            "key.pem": (self.live_dir / "key.pem").read_bytes(),
+            "trust.pem": (self.live_dir / "trust.pem").read_bytes(),
+            "state.json": (self.live_dir / "state.json").read_bytes(),
+        }
+
+    def _restore_snapshot(self, snapshot: MaterialSnapshot) -> None:
+        """Put a previously committed bundle back on disk."""
+        for name in ("cert.pem", "key.pem", "trust.pem", "state.json"):
+            self._write_atomic(name, snapshot[name])
+        self.state = int(snapshot["state"])
 
     def _build_server_context(self, state: int) -> ssl.SSLContext:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -197,6 +307,26 @@ class NodeServer:
         )
         self._thread.start()
 
+    def _simulate_listener_start_failure(self) -> None:
+        """Raise deterministically while 'starting the new listener'.
+
+        Binding an invalid port fails for every user (including root), so the
+        simulation behaves the same inside the Docker container.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            # Port -1 is invalid for every user (including root), so the
+            # simulation behaves the same inside the Docker container.
+            sock.bind(("127.0.0.1", -1))
+        except (OSError, OverflowError) as exc:
+            raise NodeListenerStartError(
+                f"模拟监听启动失败：{NODES[self.node_id]['label']}（{self.node_id}）"
+                f" 已加载新证书/私钥/信任根，但新 TLS 监听无法启动（{type(exc).__name__}: {exc}），"
+                "编排器将恢复上一步配置并重新拉起旧监听。"
+            ) from exc
+        finally:
+            sock.close()
+
     def _stop_listener(self) -> None:
         httpd, thread = self._httpd, self._thread
         self._httpd = None
@@ -212,45 +342,118 @@ class NodeServer:
             self._stop_listener()
 
     # ------------------------------------------------------------------ reload
-    def reload_to(self, target_state: int, inject_failure: bool = False) -> dict[str, Any]:
-        """Reload this single node to ``target_state``.
+    def reload_to(
+        self,
+        target_state: int,
+        inject_failure: bool = False,
+        fault_phase: str | None = None,
+        auto_commit: bool = True,
+    ) -> dict[str, Any]:
+        """Reload this single node to ``target_state`` as one transaction.
 
-        On ``inject_failure`` the reload is simulated to fail after the old
-        listener is stopped; the previous committed configuration is restored
-        and the listener brought back up (rollback), then ``NodeReloadError``
-        is raised so the engine halts at the current step.
+        ``fault_phase`` selects a deterministic simulated failure:
+
+          * ``material_write`` (also the legacy ``inject_failure=True``
+            mode): the new cert/trust are written, then the private-key write
+            fails;
+          * ``listener_start``: material is fully written but the new TLS
+            listener cannot be brought up.
+
+        In every failure case the previous committed cert/key/trust bundle is
+        restored on disk and the previous listener is restarted before the
+        error propagates.  A brief listener gap during the switch is expected.
+
+        With ``auto_commit=True`` (the default, used by environment resets and
+        direct callers) the new bundle immediately becomes the rollback point.
+        The engine passes ``auto_commit=False`` so that the previous committed
+        bundle remains the rollback target until every selected link passes
+        its fresh mTLS verification; it then calls :meth:`commit_reload`.
         """
         with self._lock:
             previous = self.state
-            if target_state == previous and not inject_failure:
+            if target_state == previous and not inject_failure and fault_phase is None:
                 return {"changed": False, "node_id": self.node_id, "state": previous}
 
-            if inject_failure:
-                # Tear down the live listener as a real reload would, then the
-                # simulated reload fails before the new config is committed.
-                self._stop_listener()
-                try:
-                    raise NodeReloadError(
-                        f"模拟重载失败：{NODES[self.node_id]['label']}（{self.node_id}）"
-                        f" 的重载进程未完成切换，编排器已回滚到上一步配置（状态 "
-                        f"{STATE_INFO[previous]['key']}）。"
-                    )
-                finally:
-                    # live/ still contains the previous committed PEM bundle.
-                    self.state = previous
-                    self._start_listener()
-                # The raise above propagates after the finally block.
+            # Backward-compatible boolean injection == material-write failure.
+            if inject_failure and fault_phase is None:
+                fault_phase = PHASE_MATERIAL_WRITE
 
-            # Normal commit: stop, atomically-ish replace material, restart.
-            self._stop_listener()
-            self._install_material(target_state)
+            # Snapshot the last good configuration before touching anything.
+            committed = self._last_committed or self._snapshot_live()
+            self._stop_listener()  # brief disconnection window starts here
+            try:
+                if fault_phase == PHASE_MATERIAL_WRITE:
+                    # Raises after cert/trust were rewritten; disk is now a
+                    # partial new bundle and must be restored below.
+                    self._install_material(target_state, fail_key_write=True)
+                else:
+                    new_bundle = self._install_material(target_state)
+                    if fault_phase == PHASE_LISTENER_START:
+                        self._simulate_listener_start_failure()
+                    self.state = target_state
+                    self._start_listener()
+            except NodeReloadError:
+                # Real rollback: restore previous material, restart old
+                # listener with the previous (committed) state.
+                self._pending_bundle = None
+                self._restore_snapshot(committed)
+                try:
+                    self._start_listener()
+                except OSError as rb_exc:  # pragma: no cover - defensive
+                    raise NodeReloadError(
+                        f"回滚后监听仍无法启动：{rb_exc}", phase=PHASE_LISTENER_START
+                    ) from rb_exc
+                self._last_committed = self._snapshot_live()
+                raise
+
+            # The new listener is up on the new material.  External callers
+            # commit immediately; the engine keeps the bundle pending until
+            # link verification confirms the step.
             self.state = target_state
-            self._start_listener()
+            if auto_commit:
+                self._last_committed = new_bundle
+                self._pending_bundle = None
+            else:
+                self._pending_bundle = new_bundle
             return {
                 "changed": True,
                 "node_id": self.node_id,
                 "from_state": previous,
                 "to_state": target_state,
+                "port": self.port,
+            }
+
+    def commit_reload(self) -> None:
+        """Promote the loaded configuration to the committed rollback point.
+
+        Called by the engine only after all selected links pass their fresh
+        mTLS probes against the new configuration.
+        """
+        with self._lock:
+            pending = getattr(self, "_pending_bundle", None)
+            if pending is not None:
+                self._last_committed = pending
+                self._pending_bundle = None
+
+    def rollback_to_committed(self) -> dict[str, Any]:
+        """Restore the last committed bundle and restart that listener.
+
+        Used by the engine when the post-reload link verification fails: the
+        new configuration was physically loaded but the step is not confirmed,
+        so the node must go back to the previous step's configuration.
+        """
+        with self._lock:
+            self._pending_bundle = None
+            committed = self._last_committed
+            if committed is None:  # pragma: no cover - always set in __init__
+                committed = self._snapshot_live()
+            self._stop_listener()
+            self._restore_snapshot(committed)
+            self._start_listener()
+            self._last_committed = self._snapshot_live()
+            return {
+                "node_id": self.node_id,
+                "state": self.state,
                 "port": self.port,
             }
 
@@ -296,8 +499,14 @@ def _probe(
     client_cert_pem: bytes | None = None,
     client_key_pem: bytes | None = None,
     trust_pem: bytes | None = None,
+    refuse: bool = False,
 ) -> ProbeResult:
-    """Perform one fresh mTLS GET /ping and return a structured result."""
+    """Perform one fresh mTLS GET /ping and return a structured result.
+
+    With ``refuse=True`` the TCP connection is made against a port that is
+    bound but not listening, producing a real ``ConnectionRefusedError`` so
+    the "link physically down" path is exercised end to end.
+    """
     result = ProbeResult(key=key, source=source, target=target, ok=False)
     raw: socket.socket | None = None
     tls: ssl.SSLSocket | None = None
@@ -325,6 +534,18 @@ def _probe(
                 tdir = Path(td)
                 (tdir / "trust.pem").write_bytes(trust_pem)
                 ctx.load_verify_locations(cafile=str(tdir / "trust.pem"))
+
+        if refuse:
+            # A bound-but-unlistened socket refuses immediately on Linux,
+            # producing a real ConnectionRefusedError before any TLS work.
+            gate = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                gate.bind(("127.0.0.1", 0))
+                dead_port = gate.getsockname()[1]
+            finally:
+                gate.close()
+            socket.create_connection(("127.0.0.1", dead_port), timeout=timeout)
+            raise ConnectionRefusedError("injected link outage: port closed")
 
         raw = socket.create_connection(("127.0.0.1", target_port), timeout=timeout)
         tls = ctx.wrap_socket(raw, server_hostname=target_hostname)
@@ -365,8 +586,9 @@ def _probe(
         )
         return result
     except Exception as exc:  # any handshake / IO failure means the link is down
+        result.injected = bool(refuse)
         result.error = f"{type(exc).__name__}: {exc}"
-        result.detail = "mTLS 连接建立失败"
+        result.detail = "mTLS 连接建立失败" + ("（注入的链路中断）" if refuse else "")
         return result
     finally:
         if tls is not None:
@@ -392,6 +614,9 @@ class DrillWorld:
         self.nodes: dict[str, NodeServer] = {
             nid: NodeServer(nid, self.pki, self.data_dir / "runtime") for nid in NODE_ORDER
         }
+        # One-shot injection: key of the next probe that must fail with a
+        # real connection refusal.  Always consumed after one probe.
+        self._refusal_key: str | None = None
 
     def state_dict(self) -> dict[str, int]:
         return {nid: self.nodes[nid].state for nid in NODE_ORDER}
@@ -402,17 +627,53 @@ class DrillWorld:
     def reset_initial(self) -> None:
         """Put every node back to the baseline A config (used by new plans)."""
         with self.lock:
+            self._refusal_key = None
             for nid in NODE_ORDER:
                 self.nodes[nid].reload_to(STATE_A)
 
-    def reload_node(self, node_id: str, target_state: int, inject_failure: bool = False):
+    def reload_node(
+        self,
+        node_id: str,
+        target_state: int,
+        inject_failure: bool = False,
+        fault_phase: str | None = None,
+        auto_commit: bool = True,
+    ):
         with self.lock:
-            return self.nodes[node_id].reload_to(target_state, inject_failure)
+            return self.nodes[node_id].reload_to(
+                target_state,
+                inject_failure=inject_failure,
+                fault_phase=fault_phase,
+                auto_commit=auto_commit,
+            )
+
+    def rollback_node(self, node_id: str) -> dict[str, Any]:
+        with self.lock:
+            return self.nodes[node_id].rollback_to_committed()
+
+    def commit_node_reload(self, node_id: str) -> None:
+        """Promote the node's loaded config after all link probes passed."""
+        with self.lock:
+            self.nodes[node_id].commit_reload()
+
+    def arm_probe_refusal(self, link_key: str) -> None:
+        """Make the next probe of ``link_key`` fail with a real refused connect."""
+        with self.lock:
+            self._refusal_key = link_key
+
+    def disarm_probe_refusal(self) -> None:
+        with self.lock:
+            self._refusal_key = None
 
     def probe_link(self, key: str) -> ProbeResult:
         source_id, target_id = key.split("->", 1)
         source = self.nodes[source_id]
         target = self.nodes[target_id]
+        with self.lock:
+            refuse = self._refusal_key == key
+            if refuse:
+                # One-shot: never let the injection leak into recovery probes.
+                self._refusal_key = None
         return _probe(
             key=key,
             source=source_id,
@@ -420,6 +681,7 @@ class DrillWorld:
             source_live=source.live_dir,
             target_port=target.port or 0,
             target_hostname=target_id,
+            refuse=refuse,
         )
 
     def probe_all(self, link_keys: list[str]) -> list[ProbeResult]:

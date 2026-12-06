@@ -94,10 +94,18 @@
           <div class="progress-track"><div class="progress-bar" id="progressBar"></div></div>
           <div class="current-step" id="currentStep"></div>
 
-          <label class="fail-inject">
-            <input type="checkbox" id="injectFailure">
-            <span>模拟下一次重载失败（停止该节点监听后触发失败并自动回滚到上一步配置，停在本步等待重试）</span>
-          </label>
+          <div class="fail-inject" id="failInjectBox">
+            <label class="fail-inject-head" for="faultMode">
+              <b>下一次执行的故障注入</b>
+              <span class="hint">仅作用一次；无论在哪个环节失败，节点的证书/私钥/信任根与监听都会恢复到上一步，并通过新的双向 TLS 连接复测后才允许重试。</span>
+            </label>
+            <select id="faultMode" class="fault-select">
+              <option value="">不注入故障（正常执行）</option>
+              <option value="material_write">写入中断：新证书已落盘、私钥写入失败</option>
+              <option value="listener_start">监听启动失败：材料已写入、新监听起不来</option>
+              <option value="verify">链路不通：新监听已启动，选定链路实测失败</option>
+            </select>
+          </div>
 
           <div class="form-actions run-actions">
             <button class="btn btn-primary big" id="btnStep" type="button">执行下一步</button>
@@ -140,8 +148,8 @@
           <div class="card-head"><h2>演练说明</h2></div>
           <ul class="note-list">
             <li>4 个节点均为进程内真实 TLS 服务（127.0.0.1 临时端口），证书由内置 OLD/NEW CA 用 RSA-2048 实时签发，校验使用 OpenSSL 完整链与主机名验证。</li>
-            <li>每个计划步骤只重载一个节点；一次重载可同时更换叶子证书与信任束。</li>
-            <li>失败注入会真实停止监听、触发失败并把上一版 PEM 配置重新拉起，计划游标不前进。</li>
+            <li>每个计划步骤只重载一个节点；一次重载可同时更换叶子证书与信任束，全部选定链路的全新双向 TLS 实测通过后本步才算完成。</li>
+            <li>材料写入中断、监听启动失败或链路实测不通时，节点的证书/私钥/信任根与监听都会恢复到上一步；恢复复测确认能接受新的双向 TLS 连接后才允许重试。</li>
             <li>部署方式：<code>docker compose up --build</code>，浏览器打开 <code>http://localhost:8000</code>。</li>
           </ul>
         </section>

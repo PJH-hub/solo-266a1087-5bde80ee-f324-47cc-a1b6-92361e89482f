@@ -213,8 +213,17 @@ table.plan-table { width: 100%; border-collapse: collapse; min-width: 760px; fon
 .progress-track { height: 10px; background: #e2e8f0; border-radius: 999px; overflow: hidden; }
 .progress-bar { height: 100%; width: 0; background: linear-gradient(90deg, #2563eb, #059669); border-radius: 999px; transition: width .35s ease; }
 .current-step { margin: 12px 0 4px; font-size: 14px; font-weight: 600; color: var(--ink); min-height: 22px; }
-.fail-inject { display: flex; gap: 10px; align-items: flex-start; margin: 12px 0 4px; padding: 11px 14px; border-radius: 10px; background: #fff7ed; border: 1px solid #fed7aa; cursor: pointer; font-size: 13px; color: #7c2d12; }
-.fail-inject input { width: 17px; height: 17px; margin-top: 2px; accent-color: var(--bad); }
+.fail-inject { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 4px; padding: 11px 14px; border-radius: 10px; background: #fff7ed; border: 1px solid #fed7aa; font-size: 13px; color: #7c2d12; }
+.fail-inject-head { display: flex; flex-direction: column; gap: 3px; cursor: default; }
+.fault-select { width: 100%; max-width: 520px; padding: 8px 10px; border-radius: 8px; border: 1px solid #fdba74; background: #fff; color: var(--ink); font-size: 13px; }
+.fault-select:focus { outline: 2px solid #fb923c; outline-offset: 1px; }
+.phase-chip { display: inline-block; font-size: 11px; font-weight: 800; padding: 2px 9px; border-radius: 999px; background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
+.phase-chip.phase-verify { background: #ede9fe; color: #6d28d9; border-color: #ddd6fe; }
+.recovery-box { margin-top: 9px; border: 1px solid #bae6fd; background: #f0f9ff; border-radius: 10px; padding: 9px 11px; }
+.recovery-box.rec-bad { border-color: #fca5a5; background: #fff7f7; }
+.recovery-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 800; font-size: 12.5px; }
+.rec-ok-tag { color: var(--ok); }
+.rec-bad-tag { color: var(--bad); }
 .run-actions { margin-top: 12px; }
 .run-alert { margin-top: 14px; }
 .subhead { font-size: 13.5px; margin: 18px 0 8px; color: var(--ink-2); }
